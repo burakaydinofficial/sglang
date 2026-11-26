@@ -413,18 +413,27 @@ class Ernie5_5MlaAttention(DeepseekV2AttentionMLA):
         return super().q_b_proj_forward(q_lora)
 
     def prepare_attention_output_gate(self, hidden_states):
-        # Placeholder for the inner-state slot; forward_absorb_prepare swaps in
-        # the gate projected in q_b_proj_forward.
+        # Placeholder for the inner-state slot; the absorb prepares swap in the
+        # gate projected in q_b_proj_forward.
         return hidden_states
 
-    def forward_absorb_prepare(self, *args, **kwargs):
-        inner_state = super().forward_absorb_prepare(*args, **kwargs)
+    def _with_projected_gate(self, inner_state):
         gate, self._gate = self._gate, None
         if gate is None:
             raise RuntimeError(
                 "the q-LoRA latent for the output gate was not projected"
             )
         return (*inner_state[:-1], gate)
+
+    def forward_absorb_prepare(self, *args, **kwargs):
+        return self._with_projected_gate(
+            super().forward_absorb_prepare(*args, **kwargs)
+        )
+
+    def forward_absorb_rocm_prepare(self, *args, **kwargs):
+        return self._with_projected_gate(
+            super().forward_absorb_rocm_prepare(*args, **kwargs)
+        )
 
     def apply_attention_output_gate(self, attn_out, gate):
         return fused_sigmoid_mul(self.postmix(attn_out), gate, round_sigmoid=True)

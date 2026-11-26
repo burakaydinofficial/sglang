@@ -412,6 +412,8 @@ class DeepseekMHAForwardMixin:
             attn_output = attn_output.reshape(
                 -1, self.num_local_heads * self.v_head_dim
             )
+            if gate is not None:
+                attn_output = self._apply_gated(attn_output, gate)
             output, _ = self.o_proj(attn_output)
             return output
 

@@ -60,6 +60,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     is_in_tc_piecewise_cuda_graph,
 )
 from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla import (
+    _finish_absorb_output,
     _select_local_dcp_heads_for_autotune,
 )
 from sglang.srt.models.deepseek_common.utils import (
@@ -304,8 +305,16 @@ def rocm_absorb_q_bmm(
 def rocm_absorb_v_bmm(
     attn: DeepseekV2AttentionMLA,
     attn_output: torch.Tensor,
+    *,
+    fuse_o_proj_quant: bool = True,
 ) -> torch.Tensor:
-    """Absorb ``attn_output @ w_vc`` (+ optional fused flatten quant) on HIP."""
+    """Absorb ``attn_output @ w_vc`` (+ optional fused flatten quant) on HIP.
+
+    For an MXFP4 or block-scale FP8 ``o_proj`` the flatten is fused with that
+    layer's input quantization. ``fuse_o_proj_quant=False`` returns the flat BF16
+    output instead: an attention output gate must apply to it before ``o_proj``,
+    which then quantizes its own input.
+    """
     # TODO(haishaw): add bmm_fp8 to ROCm
     if _use_aiter_gfx95 and attn.w_vc.dtype == torch.uint8:
         x = attn_output.transpose(0, 1)
@@ -394,6 +403,11 @@ def rocm_absorb_v_bmm(
                 attn_output.to(torch.bfloat16).transpose(0, 1),
                 _absorb_weight_bf16(attn.w_vc, attn.w_scale),
             )
+
+    if not fuse_o_proj_quant:
+        if _bmm_buf is not None:
+            return _bmm_buf.flatten(1, 2)
+        return attn_bmm_output.transpose(0, 1).flatten(1, 2)
 
     if _bmm_buf is not None:
         # _bmm_buf is already (batch, heads, dim) contiguous
@@ -583,6 +597,11 @@ class DeepseekMLARocmForwardMixin:
     Subclasses that customize those shared-path hooks must also customize this
     mixin's forward methods to support MLA_ROCM. ROCm dense MHA preparation
     does dispatch ``run_mla_indexer``.
+
+    The attention output gate follows the shared path: prepare emits the
+    ``prepare_attention_output_gate`` slot, and the core applies the gate before
+    ``o_proj``. Subclasses that rewrite the shared prepare's state (e.g. to swap
+    in a gate projected later) must rewrite ``forward_absorb_rocm_prepare``'s too.
     """
 
     def forward_absorb_rocm_prepare(
@@ -595,6 +614,12 @@ class DeepseekMLARocmForwardMixin:
         prev_topk_indices: Optional[torch.Tensor] = None,
     ):
         from sglang.srt.model_executor.runner import get_is_capture_mode
+
+        attention_output_gate = (
+            self.prepare_attention_output_gate(hidden_states)
+            if hasattr(self, "prepare_attention_output_gate")
+            else None
+        )
 
         q_replicate_active = (
             self.is_dcp_q_replicate_phase(forward_batch)
@@ -913,6 +938,13 @@ class DeepseekMLARocmForwardMixin:
             topk_indices,
             llama_4_scaling,
             q_nope if fuse_bmm_rope_cache else None,
+            # As in the shared forward_absorb_prepare: the slot is emitted only for
+            # models owning the gate hook; others append their own gate, or none.
+            *(
+                (attention_output_gate,)
+                if hasattr(self, "prepare_attention_output_gate")
+                else ()
+            ),
         )
 
     def _applies_rope_in_prepare(
@@ -962,6 +994,7 @@ class DeepseekMLARocmForwardMixin:
         topk_indices,
         llama_4_scaling,
         q_nope_unabsorbed=None,
+        attention_output_gate: Optional[torch.Tensor] = None,
     ):
         save_kv_cache = True
 
@@ -1170,12 +1203,9 @@ class DeepseekMLARocmForwardMixin:
                         is_lse_base_on_e=is_lse_base_on_e,
                         comm_backend=dcp_comm_backend,
                     ).flatten(1, 2)
-                    output, _ = self.o_proj(attn_bmm_output)
-                    if self.next_skip_topk is None:
-                        return output
-                    if not self.next_skip_topk:
-                        return output, None
-                    return output, topk_indices
+                    return _finish_absorb_output(
+                        self, attn_bmm_output, attention_output_gate, topk_indices
+                    )
                 if dcp_comm_backend in ("a2a", "fi_a2a"):
                     # A2A exchange of head partials + LSE, then local Triton combine.
                     attn_output = dcp_a2a_lse_reduce(
@@ -1228,7 +1258,9 @@ class DeepseekMLARocmForwardMixin:
                 attn_bmm_output[:, :expected_m, :].transpose(0, 1).flatten(1, 2)
             )
         else:
-            attn_bmm_output = rocm_absorb_v_bmm(self, attn_output)
+            attn_bmm_output = rocm_absorb_v_bmm(
+                self, attn_output, fuse_o_proj_quant=attention_output_gate is None
+            )
 
         if _SGLANG_EXPERIMENTAL_LORA_OPTI:
             from sglang.srt.lora.trtllm_lora_temp.deepseek_mla_correction import (
@@ -1242,16 +1274,9 @@ class DeepseekMLARocmForwardMixin:
             attn_bmm_output = apply_kv_b_lora_v_correction(
                 self, attn_output, attn_bmm_output
             )
-        output, _ = self.o_proj(attn_bmm_output)
-
-        if self.next_skip_topk is None:
-            return output
-
-        # Return topk_indices for the next layer when enabling index cache
-        if not self.next_skip_topk:
-            return output, None
-        else:
-            return output, topk_indices
+        return _finish_absorb_output(
+            self, attn_bmm_output, attention_output_gate, topk_indices
+        )
 
     def _dcp_q_gather_dtype(self: DeepseekV2AttentionMLA) -> Optional[torch.dtype]:
         """FP8 KV dtype to gather q in, or None to gather it as computed.

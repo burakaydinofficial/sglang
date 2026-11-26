@@ -205,8 +205,10 @@ class DsV3MLA(DeepseekV2AttentionMLA):
             zero_allocator=zero_allocator,
             llama_4_scaling=llama_4_scaling,
         )
-        gate = self._forward_gated(hidden_states)
-        s = (s[0], s[1], s[2], s[3] + (gate,))
+        # An empty batch returns from prepare without an inner state to extend.
+        if s[3] is not None:
+            gate = self._forward_gated(hidden_states)
+            s = (s[0], s[1], s[2], s[3] + (gate,))
         return self.forward_core(s)
 
     def _forward_gated(self, hidden_states: torch.Tensor):
